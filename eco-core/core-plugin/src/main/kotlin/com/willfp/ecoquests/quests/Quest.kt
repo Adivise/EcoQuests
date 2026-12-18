@@ -13,6 +13,7 @@ import com.willfp.eco.core.items.Items
 import com.willfp.eco.core.items.builder.modify
 import com.willfp.eco.core.placeholder.PlayerPlaceholder
 import com.willfp.eco.core.placeholder.PlayerlessPlaceholder
+import com.willfp.eco.core.placeholder.RegistrablePlaceholder
 import com.willfp.eco.core.placeholder.context.placeholderContext
 import com.willfp.eco.core.registry.KRegistrable
 import com.willfp.eco.util.formatEco
@@ -26,7 +27,9 @@ import com.willfp.ecoquests.gui.QuestsGUI
 import com.willfp.ecoquests.tasks.Task
 import com.willfp.ecoquests.tasks.TaskTemplate
 import com.willfp.ecoquests.tasks.Tasks
+import com.willfp.ecoquests.util.fillFrom
 import com.willfp.ecoquests.util.formatDuration
+import com.willfp.ecoquests.util.getItemOrDefault
 import com.willfp.ecoquests.util.randomlyPick
 import com.willfp.libreforge.EmptyProvidedHolder
 import com.willfp.libreforge.ViolationContext
@@ -66,17 +69,11 @@ class Quest(
 
     private val guiItem = Items.lookup(config.getString("gui.item")).item
 
-    private val startedGuiItem = config.getStringOrNull("gui.started-item")
-        ?.let { Items.lookup(it).item }
-        ?: guiItem
+    private val startedGuiItem = config.getItemOrDefault(path = "gui.started-item", default = guiItem)
 
-    private val completedGuiItem = config.getStringOrNull("gui.completed-item")
-        ?.let { Items.lookup(it).item }
-        ?: guiItem
+    private val completedGuiItem = config.getItemOrDefault(path = "gui.completed-item", default = guiItem)
 
-    private val lockedGuiItem = config.getStringOrNull("gui.locked-item")
-        ?.let { Items.lookup(it).item }
-        ?: guiItem
+    private val lockedGuiItem = config.getItemOrDefault(path = "gui.locked-item", default = guiItem)
 
     private fun guiItemFor(player: Player) = when {
         hasCompleted(player) -> completedGuiItem
@@ -217,8 +214,8 @@ class Quest(
         } else {
             // If taskAmount is less than availableTasks.size then tasks are selected and ordered randomly,
             // and the selection is kept until the quest resets.
-            loadTasks()?.takeIf { isResettable || it.isInPool() }
-                ?: availableTasks.randomlyPick(taskAmount).also { saveTasks(it) }
+            (loadTasks()?.takeIf { isResettable || it.isInPool() } ?: availableTasks.randomlyPick(taskAmount))
+                .also { saveTasks(it) }
         }
     }
         private set
@@ -278,42 +275,42 @@ class Quest(
         ViolationContext(plugin, "quest $id start-conditions")
     )
 
-    init {
+    private val placeholders = listOf(
         PlayerlessPlaceholder(plugin, "quest_${id}_name") {
             this.name
-        }.register()
+        },
 
         PlayerPlaceholder(plugin, "quest_${id}_description") {
             this.getDescription(it).joinToString(" ")
-        }.register()
+        },
 
         PlayerlessPlaceholder(plugin, "quest_${id}_tasks") {
             this.tasks.size.toNiceString()
-        }.register()
+        },
 
         PlayerPlaceholder(plugin, "quest_${id}_started") {
             hasStarted(it).toNiceString()
-        }.register()
+        },
 
         PlayerPlaceholder(plugin, "quest_${id}_completed") {
             hasCompleted(it).toNiceString()
-        }.register()
+        },
 
         PlayerPlaceholder(plugin, "quest_${id}_tasks_completed") {
             this.tasks.count { t -> t.hasCompleted(it) }.toNiceString()
-        }.register()
+        },
 
         PlayerlessPlaceholder(plugin, "quest_${id}_time_until_reset") {
             formatDuration(this.minutesUntilReset)
-        }.register()
+        },
 
         PlayerPlaceholder(plugin, "quest_${id}_time_since_start") {
             if (hasStarted(it)) formatDuration(this.getTimeSinceStart(it)) else ""
-        }.register()
+        },
 
         PlayerPlaceholder(plugin, "quest_${id}_time_since_completed") {
             if (hasCompleted(it)) formatDuration(this.getTimeSinceCompletion(it)) else ""
-        }.register()
+        },
 
         PlayerPlaceholder(plugin, "quest_${id}_time_since") {
             if (hasCompleted(it)) {
@@ -328,32 +325,30 @@ class Quest(
                 plugin.langYml.getString("time-since.never")
                     .formatEco(it)
             }
-        }.register()
-
-        for (i in 1..this.tasks.size) {
-            PlayerPlaceholder(plugin, "quest_${id}_task_${i}_required_xp") {
-                this.tasks[i-1].getExperienceRequired(it).toNiceString()
-            }.register()
-
-            PlayerPlaceholder(plugin, "quest_${id}_task_${i}_xp") {
-                this.tasks[i-1].getExperience(it).toNiceString()
-            }.register()
-
-            PlayerPlaceholder(plugin, "quest_${id}_task_${i}_description") {
-                this.tasks[i-1].getDescription(it)
-            }.register()
-
-            PlayerPlaceholder(plugin, "quest_${id}_task_${i}_completed") {
-                this.tasks[i-1].hasCompleted(it).toNiceString()
-            }.register()
-
-            PlayerPlaceholder(plugin, "quest_${id}_task_${i}_completed_description") {
-                this.tasks[i-1].getCompletedDescription(it)
-            }.register()
         }
+    ) + (1..tasks.size.coerceAtLeast(taskAmount)).flatMap { taskPlaceholders(it) }
+
+    private val allPlaceholders: List<RegistrablePlaceholder>
+        get() = placeholders + (availableTasks + tasks).flatMap { it.placeholders }
+
+    private fun taskPlaceholders(number: Int): List<RegistrablePlaceholder> {
+        fun placeholder(suffix: String, value: (Task, Player) -> String) =
+            PlayerPlaceholder(plugin, "quest_${id}_task_${number}_$suffix") { player ->
+                tasks.getOrNull(number - 1)?.let { value(it, player) }.orEmpty()
+            }
+
+        return listOf(
+            placeholder("required_xp") { task, player -> task.getExperienceRequired(player).toNiceString() },
+            placeholder("xp") { task, player -> task.getExperience(player).toNiceString() },
+            placeholder("description") { task, player -> task.getDescription(player) },
+            placeholder("completed") { task, player -> task.hasCompleted(player).toNiceString() },
+            placeholder("completed_description") { task, player -> task.getCompletedDescription(player) }
+        )
     }
 
     override fun onRegister() {
+        allPlaceholders.forEach { it.register() }
+
         for (task in tasks) {
             task.bind()
         }
@@ -361,6 +356,8 @@ class Quest(
 
     override fun onRemove() {
         saveTasks()
+
+        allPlaceholders.forEach { it.unregister() }
 
         for (task in tasks) {
             task.unbind()
@@ -383,7 +380,7 @@ class Quest(
 
     // Progress from an older epoch is stale, so a reset doesn't have to clear it
     // player by player. See reset().
-    private val resetEpoch: Int
+    internal val resetEpoch: Int
         get() = ServerProfile.load().read(resetEpochKey)
 
     fun hasCompleted(player: OfflinePlayer): Boolean {
@@ -526,9 +523,12 @@ class Quest(
         // Unbind old tasks
         for (task in tasks) {
             task.unbind()
+            task.placeholders.forEach { it.unregister() }
         }
 
         tasks = availableTasks.randomlyPick(taskAmount)
+
+        allPlaceholders.forEach { it.register() }
 
         // Bind new tasks
         for (task in tasks) {
@@ -566,7 +566,7 @@ class Quest(
             savedTasks += template.create(this, xpExpr)
         }
 
-        return savedTasks
+        return savedTasks.fillFrom(availableTasks, amount = serialized.size.coerceAtMost(taskAmount)) { it.template }
     }
 
     private fun List<Task>.isInPool(): Boolean {
@@ -580,7 +580,11 @@ class Quest(
             "${it.template.id}:${it.xpExpr}"
         }
 
-        ServerProfile.load().write(savedTasksKey, serialized)
+        val profile = ServerProfile.load()
+
+        if (profile.read(savedTasksKey) != serialized) {
+            profile.write(savedTasksKey, serialized)
+        }
     }
 
     fun checkCompletion(player: Player): Boolean {

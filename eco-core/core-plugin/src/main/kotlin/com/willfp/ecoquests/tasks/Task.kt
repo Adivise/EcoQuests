@@ -20,6 +20,8 @@ import org.bukkit.entity.Player
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 
+private const val LEGACY_EPOCH = -1
+
 private val warnedInvalidRequirements = ConcurrentHashMap.newKeySet<String>()
 
 private fun warnInvalidRequirement(questId: String, taskId: String, requirement: Double) {
@@ -61,6 +63,12 @@ class Task(
         false
     )
 
+    private val epochKey = PersistentDataKey(
+        plugin.createNamespacedKey("${quest.id}_task_${template.id}_epoch"),
+        PersistentDataKeyType.INT,
+        LEGACY_EPOCH
+    )
+
     private val xpGainMethods = template.xpGainMethods.map { it.clone() }
 
     internal val gainXpDisplay = TaskGainXpSettings(
@@ -82,23 +90,23 @@ class Task(
         }
     }
 
-    init {
+    internal val placeholders = listOf(
         PlayerPlaceholder(plugin, "${quest.id}_task_${template.id}_required_xp") {
             getExperienceRequired(it).toNiceString()
-        }.register()
+        },
 
         PlayerPlaceholder(plugin, "${quest.id}_task_${template.id}_xp") {
             getExperience(it).toNiceString()
-        }.register()
+        },
 
         PlayerPlaceholder(plugin, "${quest.id}_task_${template.id}_description") {
             getDescription(it)
-        }.register()
+        },
 
         PlayerPlaceholder(plugin, "${quest.id}_task_${template.id}_completed") {
             hasCompleted(it).toNiceString()
-        }.register()
-    }
+        }
+    )
 
     fun bind() {
         for (counter in xpGainMethods) {
@@ -117,27 +125,25 @@ class Task(
         player.profile.write(xpRequiredKey, 0.0)
         player.profile.write(xpExprKey, "")
         player.profile.write(hasCompletedKey, false)
+        player.profile.write(epochKey, quest.resetEpoch)
     }
 
-    fun hasCompleted(player: OfflinePlayer): Boolean {
-        return quest.hasStarted(player) && player.profile.read(hasCompletedKey)
-    }
+    private fun hasStaleProgress(player: OfflinePlayer): Boolean =
+        player.profile.read(epochKey).let { it != LEGACY_EPOCH && it != quest.resetEpoch }
 
-    private fun generateExperienceRequired(player: Player): Double {
-        return evaluateExpression(
-            xpExpr,
-            placeholderContext(
-                player = player
-            )
-        )
-    }
+    fun hasCompleted(player: OfflinePlayer): Boolean =
+        quest.hasStarted(player) && !hasStaleProgress(player) && player.profile.read(hasCompletedKey)
 
     fun getExperienceRequired(player: Player): Double {
+        if (hasStaleProgress(player)) {
+            reset(player)
+        }
+
         val required = player.profile.read(xpRequiredKey)
         val cachedExpr = player.profile.read(xpExprKey)
 
         return if (required <= 0 || cachedExpr != xpExpr) {
-            val newRequired = generateExperienceRequired(player)
+            val newRequired = evaluateExpression(xpExpr, placeholderContext(player = player))
 
             if (newRequired <= 0) {
                 warnInvalidRequirement(questId = quest.id, taskId = template.id, requirement = newRequired)
@@ -152,9 +158,8 @@ class Task(
         }
     }
 
-    fun getExperience(player: OfflinePlayer): Double {
-        return if (quest.hasStarted(player)) player.profile.read(xpKey) else 0.0
-    }
+    fun getExperience(player: OfflinePlayer): Double =
+        if (quest.hasStarted(player) && !hasStaleProgress(player)) player.profile.read(xpKey) else 0.0
 
     /**
      * Gain experience naturally.
@@ -184,6 +189,7 @@ class Task(
         val newXp = getExperience(player) + amount
 
         player.profile.write(xpKey, min(newXp, requiredXp))
+        player.profile.write(epochKey, quest.resetEpoch)
 
         if (newXp >= requiredXp) {
             player.profile.write(hasCompletedKey, true)
